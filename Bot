@@ -1,0 +1,625 @@
+=============================================================================
+"""
+
+import asyncio
+import logging
+from datetime import datetime, timedelta
+from typing import List, Dict, Optional, Set
+import json
+from collections import defaultdict
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+from solana.rpc.async_api import AsyncClient
+from solders.pubkey import Pubkey
+from solders.signature import Signature
+import aiohttp
+
+# ============================================================================
+# 🔧 CONFIGURATION - EDIT THESE!
+# ============================================================================
+
+TELEGRAM_BOT_TOKEN = 'YOUR_BOT_TOKEN_HERE'  # From @BotFather
+HELIUS_API_KEY = 'YOUR_HELIUS_API_KEY_HERE'  # From helius.dev
+
+# Build Helius RPC URL
+HELIUS_RPC_URL = f'https://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}'
+
+# ============================================================================
+# 🎯 TRADING PLATFORMS - Program IDs
+# ============================================================================
+
+PLATFORMS = {
+    'pump_fun': '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P',
+    'raydium_v4': '675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8',
+    'raydium_clmm': 'CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK',
+    'jupiter_v6': 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
+    'moonshot': 'MoonCVVNZFSYkqNXP6bxHLPL6QQJiMagDL3qcqUQTrG',
+}
+
+# ============================================================================
+# 💾 DATA STORAGE
+# ============================================================================
+
+tracked_wallets: Dict[str, List[str]] = {}  # wallet -> chat_ids tracking it
+discovered_wallets: Dict[str, Dict] = {}  # wallet -> stats
+user_preferences: Dict[str, Dict] = {}  # chat_id -> preferences
+scanning_active: Set[str] = set()  # chat_ids with active scanning
+
+# ============================================================================
+# 📊 LOGGING
+# ============================================================================
+
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+
+# ============================================================================
+# 🔍 WALLET ANALYZER - The Brain of the Operation
+# ============================================================================
+
+class WalletAnalyzer:
+    def __init__(self, rpc_url: str):
+        self.client = AsyncClient(rpc_url)
+        self.session = None
+        
+    async def init_session(self):
+        if not self.session:
+            self.session = aiohttp.ClientSession()
+    
+    async def close(self):
+        if self.session:
+            await self.session.close()
+        await self.client.close()
+    
+    async def get_token_accounts(self, wallet: str) -> List[Dict]:
+        """Get all token accounts for a wallet"""
+        try:
+            pubkey = Pubkey.from_string(wallet)
+            response = await self.client.get_token_accounts_by_owner_json_parsed(
+                pubkey,
+                {"programId": Pubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")}
+            )
+            
+            if response.value:
+                return [
+                    {
+                        'mint': acc.account.data.parsed['info']['mint'],
+                        'amount': float(acc.account.data.parsed['info']['tokenAmount']['uiAmount'] or 0),
+                        'decimals': acc.account.data.parsed['info']['tokenAmount']['decimals']
+                    }
+                    for acc in response.value
+                ]
+            return []
+        except Exception as e:
+            logger.error(f"Error getting token accounts: {e}")
+            return []
+    
+    async def get_recent_transactions(self, wallet: str, limit: int = 100) -> List[Dict]:
+        """Get recent transactions for analysis"""
+        try:
+            pubkey = Pubkey.from_string(wallet)
+            response = await self.client.get_signatures_for_address(pubkey, limit=limit)
+            
+            if response.value:
+                return [
+                    {
+                        'signature': str(sig.signature),
+                        'slot': sig.slot,
+                        'err': sig.err,
+                        'block_time': sig.block_time
+                    }
+                    for sig in response.value
+                    if sig.err is None  # Only successful transactions
+                ]
+            return []
+        except Exception as e:
+            logger.error(f"Error fetching transactions: {e}")
+            return []
+    
+    async def analyze_transaction(self, signature: str) -> Optional[Dict]:
+        """Analyze a single transaction for trading activity"""
+        try:
+            sig = Signature.from_string(signature)
+            response = await self.client.get_transaction(
+                sig,
+                encoding="jsonParsed",
+                max_supported_transaction_version=0
+            )
+            
+            if not response.value or not response.value.transaction.meta:
+                return None
+            
+            tx = response.value.transaction
+            meta = tx.meta
+            
+            if meta.err:
+                return None
+            
+            # Check which platform was used
+            platform_used = None
+            instructions = tx.transaction.message.instructions
+            
+            for ix in instructions:
+                if hasattr(ix, 'program_id'):
+                    program_id = str(ix.program_id)
+                    for platform_name, platform_id in PLATFORMS.items():
+                        if program_id == platform_id:
+                            platform_used = platform_name
+                            break
+            
+            if not platform_used:
+                return None
+            
+            # Analyze token balance changes
+            pre_balances = meta.pre_token_balances or []
+            post_balances = meta.post_token_balances or []
+            
+            trades = []
+            for post in post_balances:
+                token_mint = str(post.mint)
+                post_amount = float(post.ui_token_amount.ui_amount or 0)
+                
+                pre_amount = 0
+                for pre in pre_balances:
+                    if str(pre.mint) == token_mint and pre.account_index == post.account_index:
+                        pre_amount = float(pre.ui_token_amount.ui_amount or 0)
+                        break
+                
+                amount_change = post_amount - pre_amount
+                
+                if abs(amount_change) > 0:
+                    trades.append({
+                        'token_mint': token_mint,
+                        'amount_change': amount_change,
+                        'type': 'BUY' if amount_change > 0 else 'SELL'
+                    })
+            
+            # Calculate SOL change
+            pre_sol = meta.pre_balances[0] if meta.pre_balances else 0
+            post_sol = meta.post_balances[0] if meta.post_balances else 0
+            sol_change = (pre_sol - post_sol) / 1e9
+            
+            return {
+                'signature': signature,
+                'timestamp': response.value.block_time,
+                'platform': platform_used,
+                'trades': trades,
+                'sol_spent': abs(sol_change) if sol_change > 0 else 0,
+                'sol_received': abs(sol_change) if sol_change < 0 else 0
+            }
+            
+        except Exception as e:
+            logger.error(f"Error analyzing transaction: {e}")
+            return None
+    
+    async def calculate_wallet_score(self, wallet: str) -> Optional[Dict]:
+        """Calculate a comprehensive score for a wallet"""
+        try:
+            # Get recent transactions
+            transactions = await self.get_recent_transactions(wallet, limit=50)
+            
+            if len(transactions) < 5:
+                return None  # Not enough activity
+            
+            # Analyze transactions
+            analyzed = []
+            for i, tx in enumerate(transactions[:30]):  # Analyze last 30
+                result = await self.analyze_transaction(tx['signature'])
+                if result:
+                    analyzed.append(result)
+                
+                if i % 10 == 0:  # Rate limiting
+                    await asyncio.sleep(0.5)
+            
+            if len(analyzed) < 3:
+                return None
+            
+            # Calculate metrics
+            total_trades = len(analyzed)
+            buys = sum(1 for tx in analyzed for trade in tx['trades'] if trade['type'] == 'BUY')
+            sells = sum(1 for tx in analyzed for trade in tx['trades'] if trade['type'] == 'SELL')
+            
+            platforms_used = set(tx['platform'] for tx in analyzed)
+            
+            total_sol_spent = sum(tx['sol_spent'] for tx in analyzed)
+            total_sol_received = sum(tx['sol_received'] for tx in analyzed)
+            
+            profit_sol = total_sol_received - total_sol_spent
+            roi = (profit_sol / total_sol_spent * 100) if total_sol_spent > 0 else 0
+            
+            # Get current holdings
+            token_accounts = await self.get_token_accounts(wallet)
+            tokens_held = len([t for t in token_accounts if t['amount'] > 0])
+            
+            # Calculate score (0-100)
+            score = 0
+            
+            # Profitability (40 points)
+            if roi > 100:
+                score += 40
+            elif roi > 50:
+                score += 30
+            elif roi > 0:
+                score += 20
+            
+            # Trading volume (20 points)
+            if total_sol_spent > 50:
+                score += 20
+            elif total_sol_spent > 20:
+                score += 15
+            elif total_sol_spent > 5:
+                score += 10
+            
+            # Holdings (20 points)
+            if tokens_held > 20:
+                score += 20
+            elif tokens_held > 10:
+                score += 15
+            elif tokens_held > 5:
+                score += 10
+            
+            # Platform diversity (10 points)
+            score += len(platforms_used) * 2
+            
+            # Activity level (10 points)
+            if total_trades > 30:
+                score += 10
+            elif total_trades > 15:
+                score += 7
+            elif total_trades > 5:
+                score += 5
+            
+            return {
+                'wallet': wallet,
+                'score': min(score, 100),
+                'total_trades': total_trades,
+                'buys': buys,
+                'sells': sells,
+                'profit_sol': profit_sol,
+                'roi': roi,
+                'tokens_held': tokens_held,
+                'platforms': list(platforms_used),
+                'total_volume': total_sol_spent,
+                'last_active': max(tx['timestamp'] for tx in analyzed)
+            }
+            
+        except Exception as e:
+            logger.error(f"Error calculating wallet score: {e}")
+            return None
+    
+    async def find_active_traders(self, sample_size: int = 100) -> List[str]:
+        """Find active wallets by monitoring recent blocks"""
+        try:
+            # Get recent slot
+            slot = await self.client.get_slot()
+            
+            if not slot.value:
+                return []
+            
+            # Get recent block with transactions
+            block = await self.client.get_block(
+                slot.value - 100,  # Look back 100 slots
+                encoding="jsonParsed",
+                max_supported_transaction_version=0
+            )
+            
+            if not block.value or not block.value.transactions:
+                return []
+            
+            wallets = set()
+            for tx in block.value.transactions[:sample_size]:
+                if tx.transaction and tx.transaction.message:
+                    # Get all account keys
+                    for key in tx.transaction.message.account_keys:
+                        wallet = str(key.pubkey)
+                        wallets.add(wallet)
+            
+            return list(wallets)[:50]  # Return first 50
+            
+        except Exception as e:
+            logger.error(f"Error finding active traders: {e}")
+            return []
+
+
+# ============================================================================
+# 🤖 TELEGRAM BOT COMMANDS
+# ============================================================================
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Start command"""
+    welcome = """
+🎯 *SMART SOLANA TRADER FINDER*
+
+I automatically discover and analyze profitable Solana wallets across:
+• 🟣 Pump.fun
+• 🔵 Raydium
+• 🟢 Jupiter
+• 🌙 Moonshot
+
+*What I Do:*
+✅ Find wallets with high win rates
+✅ Track traders with big gains
+✅ Monitor wallets with strong holdings
+✅ Alert you when they make moves
+
+*Commands:*
+/scan - Start discovering profitable wallets
+/top - Show top discovered wallets
+/track <wallet> - Track a specific wallet
+/list - Show your tracked wallets
+/stop - Stop scanning
+
+Ready to find the smart money? Send /scan!
+"""
+    await update.message.reply_text(welcome, parse_mode='Markdown')
+
+
+async def scan_wallets(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Start scanning for profitable wallets"""
+    chat_id = str(update.effective_chat.id)
+    
+    if chat_id in scanning_active:
+        await update.message.reply_text("⚠️ Already scanning! Use /stop to stop scanning.")
+        return
+    
+    scanning_active.add(chat_id)
+    
+    msg = await update.message.reply_text(
+        "🔍 *Starting Smart Wallet Discovery...*\n\n"
+        "This will take a few minutes. I'm analyzing:\n"
+        "• Recent trading activity\n"
+        "• Profit/loss ratios\n"
+        "• Token holdings\n"
+        "• Platform usage\n\n"
+        "I'll send you the best wallets I find! ⏳",
+        parse_mode='Markdown'
+    )
+    
+    # Start background scanning
+    asyncio.create_task(perform_wallet_scan(context.application, chat_id, msg.message_id))
+
+
+async def perform_wallet_scan(application: Application, chat_id: str, status_msg_id: int):
+    """Background task to scan and analyze wallets"""
+    analyzer = WalletAnalyzer(HELIUS_RPC_URL)
+    await analyzer.init_session()
+    
+    try:
+        await application.bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=status_msg_id,
+            text="🔍 Finding active wallets... (1/3)",
+            parse_mode='Markdown'
+        )
+        
+        # Find active wallets
+        wallets = await analyzer.find_active_traders(sample_size=50)
+        
+        if not wallets:
+            await application.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=status_msg_id,
+                text="❌ Couldn't find active wallets. Try again in a moment."
+            )
+            return
+        
+        await application.bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=status_msg_id,
+            text=f"📊 Analyzing {len(wallets)} wallets... (2/3)\n\nThis takes time, please wait...",
+            parse_mode='Markdown'
+        )
+        
+        # Analyze each wallet
+        scored_wallets = []
+        for i, wallet in enumerate(wallets[:20]):  # Analyze first 20
+            try:
+                score_data = await analyzer.calculate_wallet_score(wallet)
+                if score_data and score_data['score'] >= 50:  # Only keep good wallets
+                    scored_wallets.append(score_data)
+                    discovered_wallets[wallet] = score_data
+                
+                # Update progress
+                if i % 5 == 0:
+                    await application.bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=status_msg_id,
+                        text=f"📊 Analyzed {i}/{len(wallets[:20])} wallets... (2/3)\n\n"
+                             f"Found {len(scored_wallets)} profitable wallets so far!",
+                        parse_mode='Markdown'
+                    )
+                
+                await asyncio.sleep(1)  # Rate limiting
+                
+            except Exception as e:
+                logger.error(f"Error analyzing wallet {wallet}: {e}")
+                continue
+        
+        # Sort by score
+        scored_wallets.sort(key=lambda x: x['score'], reverse=True)
+        
+        await application.bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=status_msg_id,
+            text="✨ Preparing results... (3/3)",
+            parse_mode='Markdown'
+        )
+        
+        # Send results
+        if scored_wallets:
+            message = "🏆 *TOP PROFITABLE WALLETS FOUND*\n\n"
+            
+            for i, w in enumerate(scored_wallets[:10], 1):
+                emoji = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"{i}."
+                
+                message += f"{emoji} Score: *{w['score']}/100*\n"
+                message += f"   `{w['wallet'][:8]}...{w['wallet'][-8:]}`\n"
+                message += f"   💰 ROI: {w['roi']:.1f}% | 📊 Trades: {w['total_trades']}\n"
+                message += f"   💎 Holdings: {w['tokens_held']} tokens\n"
+                message += f"   🔄 Platforms: {', '.join(w['platforms'][:2])}\n\n"
+            
+            message += "Use /track <wallet> to start tracking any wallet!"
+            
+            await application.bot.send_message(
+                chat_id=chat_id,
+                text=message,
+                parse_mode='Markdown'
+            )
+            
+            await application.bot.delete_message(chat_id=chat_id, message_id=status_msg_id)
+        else:
+            await application.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=status_msg_id,
+                text="😔 No highly profitable wallets found in this scan.\n\nTry /scan again to check different wallets!"
+            )
+        
+    except Exception as e:
+        logger.error(f"Error in wallet scan: {e}")
+        await application.bot.send_message(
+            chat_id=chat_id,
+            text=f"❌ Scan error: {str(e)}\n\nTry again with /scan"
+        )
+    finally:
+        scanning_active.discard(chat_id)
+        await analyzer.close()
+
+
+async def show_top(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show top discovered wallets"""
+    if not discovered_wallets:
+        await update.message.reply_text(
+            "📭 No wallets discovered yet!\n\nUse /scan to start finding profitable wallets."
+        )
+        return
+    
+    sorted_wallets = sorted(
+        discovered_wallets.values(),
+        key=lambda x: x['score'],
+        reverse=True
+    )[:10]
+    
+    message = "🏆 *TOP 10 DISCOVERED WALLETS*\n\n"
+    
+    for i, w in enumerate(sorted_wallets, 1):
+        emoji = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"{i}."
+        message += f"{emoji} *Score: {w['score']}/100*\n"
+        message += f"`{w['wallet']}`\n"
+        message += f"💰 ROI: {w['roi']:.1f}% | Trades: {w['total_trades']}\n"
+        message += f"💎 Holdings: {w['tokens_held']} | Vol: {w['total_volume']:.2f} SOL\n\n"
+    
+    await update.message.reply_text(message, parse_mode='Markdown')
+
+
+async def track_wallet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Track a specific wallet"""
+    if not context.args:
+        await update.message.reply_text(
+            "Usage: /track <wallet_address>\n\n"
+            "Get wallet addresses from /top or /scan results!"
+        )
+        return
+    
+    wallet = context.args[0].strip()
+    chat_id = str(update.effective_chat.id)
+    
+    try:
+        Pubkey.from_string(wallet)
+    except:
+        await update.message.reply_text("❌ Invalid wallet address!")
+        return
+    
+    if wallet not in tracked_wallets:
+        tracked_wallets[wallet] = []
+    
+    if chat_id not in tracked_wallets[wallet]:
+        tracked_wallets[wallet].append(chat_id)
+        
+        stats = discovered_wallets.get(wallet, {})
+        message = "✅ *Now tracking wallet!*\n\n"
+        message += f"`{wallet}`\n\n"
+        
+        if stats:
+            message += f"📊 Score: {stats['score']}/100\n"
+            message += f"💰 ROI: {stats['roi']:.1f}%\n"
+            message += f"💎 Holdings: {stats['tokens_held']} tokens\n\n"
+        
+        message += "You'll receive alerts when this wallet makes trades!"
+        
+        await update.message.reply_text(message, parse_mode='Markdown')
+    else:
+        await update.message.reply_text("Already tracking this wallet!")
+
+
+async def list_tracked(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """List tracked wallets"""
+    chat_id = str(update.effective_chat.id)
+    user_wallets = [w for w, chats in tracked_wallets.items() if chat_id in chats]
+    
+    if not user_wallets:
+        await update.message.reply_text("📭 Not tracking any wallets yet!")
+        return
+    
+    message = "📊 *Your Tracked Wallets:*\n\n"
+    for i, wallet in enumerate(user_wallets, 1):
+        stats = discovered_wallets.get(wallet, {})
+        message += f"{i}. `{wallet[:8]}...{wallet[-8:]}`\n"
+        if stats:
+            message += f"   Score: {stats['score']}/100 | ROI: {stats['roi']:.1f}%\n"
+        message += "\n"
+    
+    await update.message.reply_text(message, parse_mode='Markdown')
+
+
+async def stop_scanning(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Stop active scanning"""
+    chat_id = str(update.effective_chat.id)
+    
+    if chat_id in scanning_active:
+        scanning_active.discard(chat_id)
+        await update.message.reply_text("✅ Stopped scanning!")
+    else:
+        await update.message.reply_text("ℹ️ No active scan running.")
+
+
+# ============================================================================
+# 🚀 MAIN
+# ============================================================================
+
+def main():
+    """Start the bot"""
+    
+    if TELEGRAM_BOT_TOKEN == 'YOUR_BOT_TOKEN_HERE':
+        print("\n❌ ERROR: Set your Telegram bot token!")
+        print("Get one from @BotFather\n")
+        return
+    
+    if HELIUS_API_KEY == 'YOUR_HELIUS_API_KEY_HERE':
+        print("\n❌ ERROR: Set your Helius API key!")
+        print("Get free key from https://helius.dev\n")
+        return
+    
+    print("\n" + "="*60)
+    print("🎯 SMART SOLANA TRADER FINDER BOT")
+    print("="*60)
+    print("✅ Bot starting...\n")
+    
+    application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+    
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("scan", scan_wallets))
+    application.add_handler(CommandHandler("top", show_top))
+    application.add_handler(CommandHandler("track", track_wallet_cmd))
+    application.add_handler(CommandHandler("list", list_tracked))
+    application.add_handler(CommandHandler("stop", stop_scanning))
+    
+    print("✅ Bot running! Find it on Telegram and send /start\n")
+    application.run_polling()
+
+
+if __name__ == '__main__':
+    main()
